@@ -1,147 +1,160 @@
-# Documento de Especificación del SaaS: Evolución de Versiones
+# Especificación Técnica y Funcional del SaaS: Motor de Facturación y Sync ERP
 
-**Versión:** 2.0
+**Versión:** 1.0
 
-**Estado:** Definición de Hoja de Ruta Técnico-Funcional
+**Estado:** Borrador de Arquitectura & Specs
 
-**Arquitectura Base:** Decoupled Event-Driven Lakehouse & Microservices
-
----
-
-## 📄 Versión 2.0 — MVP Operativo & Onboarding Multi-Tenant (SaaS Basado en Eventos)
-
-### 1. Objetivo y Alcance
-
-Evolucionar la arquitectura base hacia un SaaS multi-tenant operativo con procesamiento asíncrono en tiempo real. Se introducen la gestión de cuentas de usuario, el cifrado de credenciales de Siigo y la cola de mensajería para desacoplar FastAPI de Azure Databricks.
-
-### 2. Arquitectura de Ingesta Asíncrona (Event-Driven)
-
-```
-[ App Frontend ] ──> ( POST /api/v1/invoices )
-                           │
-                           ▼
-                 [ FastAPI Gateway ] ──> Cifrado KMS ──> [ PostgreSQL ]
-                           │
-             (Sube PDF a ADLS Gen2 Bronze)
-                           │
-                           ▼
-                  [ Azure Event Grid ] ──> Evento: "BlobCreated"
-                           │
-                           ▼
-              [ Databricks Auto-Loader ] ──> Trigger Inferencia Vision LLM
-
-```
-
-### 3. Requisitos Funcionales Adicionales
-
-* **Gestión Multi-Tenant:**
-* Registro e inicio de sesión de empresas (`tenant_id`).
-* Almacenamiento seguro de credenciales de Siigo (`partner_id` y `api_key`) cifradas con AES-256 en PostgreSQL.
-
-
-* **Procesamiento Basado en Eventos:**
-* Uso de **Databricks Auto-Loader** (`cloudFiles`) escuchando Azure Event Grid para procesar facturas al momento en que el PDF llega al Storage, eliminando ejecuciones manuales.
-
-
-* **Webhook de Notificaciones:**
-* FastAPI expone un endpoint (`/api/v1/webhooks/status`) para que Databricks notifique cuando la factura cambie a estado `EXTRACTED` o `REQUIRES_HUMAN_REVIEW`.
-
-
-
-### 4. Cambios en Persistencia (PostgreSQL Schema)
-
-* **Tabla `tenants`:** Almacena la razón social, NIT y plan activo.
-* **Tabla `tenant_credentials`:** Guarda credenciales de Siigo e integraciones externas.
-* **Tabla `invoice_tasks`:** Mantiene la trazabilidad del estado (`PENDING`, `PROCESSING`, `EXTRACTED`, `FAILED`, `SYNCED`).
+**Entorno de Despliegue:** Azure + Databricks + Siigo API
 
 ---
 
-## 📄 Versión 3.0 — Interfaz de Consola "Human-in-the-Loop" & Self-Healing Loop
+## 1. Resumen Ejecutivo
 
-### 1. Objetivo y Alcance
+El sistema es una plataforma SaaS B2B multi-tenant diseñada para automatizar el procesamiento de facturas de compra en PDF mediante modelos de visión por inteligencia artificial (**Vision LLMs**) en **Azure Databricks**, validar su consistencia contable/matemática y sincronizarlas de forma idempotente con la **API v1 de Siigo**.
 
-Permitir la intervención humana cuando las validaciones matemáticas o reglas de negocio fallen, introduciendo una consola web interactiva de corrección rápida y un motor de auto-corrección de errores.
-
-### 2. Diagrama de Flujo del Manejo de Excepciones
-
-```
-                       [ Inferencia Vision LLM ]
-                                  │
-                  ¿Pasa Pydantic (Subtotal + IVA = Total)?
-                                 / \
-                           SI /   \ NO
-                             /     \
-    [ Estado: EXTRACTED ] ◄─┘       └─► [ Estado: REQUIRES_HUMAN_REVIEW ]
-             │                                        │
-             ▼                                        ▼
-    (Listo para Sync Siigo)               (Aparece en Consola Web)
-                                                      │
-                                          (Usuario corrige datos)
-                                                      │
-                                                      ▼
-                                       (Re-validación & Envió a Siigo)
-
-```
-
-### 3. Requisitos Funcionales Adicionales
-
-* **Panel de Revisión de Facturas (UI):**
-* Visualización del PDF original en paralelo con los datos extraídos por el LLM.
-* Edición manual de valores numéricos, proveedores o ítems cuando la regla de Pydantic ($Subtotal + IVA \neq Total$) detecte inconsistencias superiores a $1.0 COP.
-
-
-* **Self-Healing Loop (Reintentos Inteligentes):**
-* Si la API de Siigo responde con error `400 Bad Request` por catálogo de impuestos inexistente, el sistema re-solicita automáticamente la lista de tarifas a Siigo, mapea el `tax_id` correcto y reintenta el envío sin requerir soporte técnico.
-
-
-* **Auditoría de Errores (Delta Lake):**
-* Mantenimiento de la tabla `saas_prod.silver_invoices.error_logs` para registrar la tasa de acierto del modelo de visión por proveedor.
-
-
+La arquitectura adopta un enfoque **Decoupled Event-Driven**, separando las operaciones transaccionales y de gestión de usuarios (API Rest en FastAPI) del procesamiento intensivo de datos e inteligencia artificial (Lakehouse en Databricks).
 
 ---
 
-## 📄 Versión 4.0 — Mapeo Contable Automático, Reglas Avanzadas y Analítica FinTech
+## 2. Alcance del Sistema
 
-### 1. Objetivo y Alcance
+* **Ingesta:** Recepción de facturas en formato PDF vía API Rest / Carga manual.
+* **Procesamiento AI:** Rasterización en memoria y extracción de metadata estructurada mediante Azure OpenAI (GPT-4o / GPT-4o-mini).
+* **Validación de Negocio:** Guardrails con Pydantic para verificación matemática ($Subtotal + IVA = Total$) y reglas contables.
+* **Integración ERP:** Creación/consulta automática de proveedores (terceros) y registro de comprobantes de compra en Siigo API v1.
+* **Gobernanza y Persistencia:** Almacenamiento desacoplado en PostgreSQL (metadata transaccional) y Delta Lake / Unity Catalog (auditoría y analítica).
 
-Evolucionar la herramienta de un integrador de facturas a una plataforma de inteligencia financiera y automatización contable avanzada.
+---
 
-### 2. Componentes de Arquitectura Avanzada
+## 3. Arquitectura de Solución y Componentes
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│ DATABRICKS GOLD LAYER (Analítica Financiera)                           │
-│  • Mapeo Contable de Gastos con ML / Embeddings                        │
-│  • Detección de Anomalías y Duplicidad de Facturas                     │
-│  • Databricks SQL Warehouse ──> Dashboards de Gastos por Categoría      │
+│ FRONTEND / CLIENTE FINAL                                               │
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │ (HTTPS / Bearer JWT)
+                                    ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│ CAPA OPERATIVA (FastAPI + PostgreSQL)                                  │
+│  • Autenticación & Autorización Multi-Tenant                           │
+│  • Cifrado de Credenciales Siigo (KMS / AES-256)                       │
+│  • Control de Estado de Procesamiento (PENDING, EXTRACTED, SYNCED)     │
+└───────────────────┬────────────────────────────────┬───────────────────┘
+                    │                                │
+      (Publica PDF / Evento)                   (Sincroniza Factura)
+                    │                                │
+                    ▼                                ▼
+┌──────────────────────────────────────┐ ┌───────────────────────────────┐
+│ STORAGE & MESSAGING                  │ │ ERP CONNECTOR (Siigo Client)  │
+│  • ADLS Gen2 / Azure Blob (Bronze)   │ │  • Auth JWT + Auto-Refresh    │
+│  • Azure Event Grid / Local Queues   │ │  • Get/Create Proveedores     │
+└───────────────────┬──────────────────┘ └───────────────────────────────┘
+                    │
+                    ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│ DATA & AI ENGINE (Azure Databricks)                                    │
+│  • PySpark & Medallion Architecture (Bronze -> Silver)                 │
+│  • PyMuPDF (Rasterización a PNG en memoria)                            │
+│  • Inferencia Vision LLM + Pydantic Validation                         │
+│  • Delta Lake + Unity Catalog                                          │
 └────────────────────────────────────────────────────────────────────────┘
 
 ```
 
-### 3. Requisitos Funcionales Adicionales
+---
 
-* **Auto-Clasificación de Cuentas Contables (Pug-in LLM / ML):**
-* Sugerencia automática del código de cuenta contable de gasto en Siigo basado en la descripción del producto/servicio e historial de compras anteriores del tenant.
+## 4. Requisitos Funcionales y Casos de Uso
+
+### 4.1 Ingesta de Documentos
+
+* La API debe recibir archivos PDF y asignarle un `invoice_id` único y asociarlo al `tenant_id`.
+* Almacenar el documento crudo en la capa **Bronze** de ADLS Gen2.
+
+### 4.2 Extracción e Inferencia
+
+* Convertir las páginas del PDF a imágenes PNG en memoria mediante `PyMuPDF` (`fitz`), evitando I/O innecesario en disco.
+* Enviar la imagen codificada en Base64 a GPT-4o / GPT-4o-mini para mapear los campos clave del JSON de respuesta.
+
+### 4.3 Validación y Reglas de Negocio (Guardrails)
+
+* **Validación Matemática:** Forzar la regla $Subtotal + IVA = Total$ con una tolerancia máxima de $1.0 COP.
+* **Estado de Error:** Si la suma falla o la confianza es baja, marcar el registro como `REQUIRES_HUMAN_REVIEW` en PostgreSQL y Delta Lake para su edición manual.
+
+### 4.4 Sincronización con Siigo API
+
+* **Autenticación:** Gestión de token JWT con refresco automático ante errores HTTP 401.
+* **Terceros:** Buscar al proveedor por NIT. Si no existe en Siigo, crearlo dinámicamente antes de enviar el comprobante de compra.
+* **Idempotencia:** Evitar duplicación de comprobantes validando el número de factura y prefijo del proveedor.
+
+---
+
+## 5. Especificación de Datos y Schemas
+
+### Modelo Pydantic para Extracción (`ExtractedInvoice`)
+
+```python
+from pydantic import BaseModel, Field, field_validator
+from typing import List, Optional
+
+class InvoiceItem(BaseModel):
+    account_code: Optional[str] = Field(description="Código de cuenta contable sugerido")
+    description: str = Field(description="Descripción del producto o servicio")
+    quantity: float = Field(default=1.0)
+    price: float = Field(description="Precio unitario antes de impuestos")
+    tax_id: Optional[int] = Field(default=None, description="ID de tarifa de IVA en Siigo")
+
+class VendorInfo(BaseModel):
+    nit: str = Field(description="NIT o cédula del proveedor sin caracteres especiales")
+    name: str = Field(description="Razón social o nombre completo")
+    email: Optional[str] = Field(default=None)
+
+class ExtractedInvoice(BaseModel):
+    invoice_number: str
+    prefix: Optional[str] = Field(default="")
+    issue_date: str = Field(description="Fecha de emisión YYYY-MM-DD")
+    due_date: str = Field(description="Fecha de vencimiento YYYY-MM-DD")
+    vendor: VendorInfo
+    items: List[InvoiceItem]
+    subtotal: float
+    tax_amount: float
+    total: float
+
+    @field_validator("total")
+    def validate_math(cls, v, values):
+        subtotal = values.data.get("subtotal", 0.0)
+        tax = values.data.get("tax_amount", 0.0)
+        calculated = subtotal + tax
+        if abs(calculated - v) > 1.0:
+            raise ValueError(f"Error de cálculo: Subtotal ({subtotal}) + IVA ({tax}) != Total ({v})")
+        return v
+
+```
+
+---
+
+## 6. Estándares de Desarrollo y Calidad (Databricks & PySpark)
+
+1. **Nomenclatura:**
+* Archivos y Notebooks: `snake_case` con prefijo de capa (`bronze_ingest_invoices.py`, `silver_clean_invoices.py`).
+* Tablas Delta / Unity Catalog: `<catalog>.<schema>.<table>` (ej. `saas_prod.silver_invoices.stg_parsed_invoices`).
+* Variables de DataFrames PySpark: Uso de prefijo `df_` (`df_raw`, `df_cleansed`).
 
 
-* **Motor Anti-Duplicidad & Fraude:**
-* Verificación en la capa **Gold** de facturas duplicadas cruzando el número de factura, NIT del proveedor y monto total antes de la inserción en Siigo.
+2. **Modularidad:**
+* Las transformaciones PySpark deben escribirse como **funciones puras** que aceptan y retornan un `DataFrame`.
+* Prohibido el uso de `.collect()` o `.toPandas()` en capas de procesamiento masivo.
 
 
-* **Análisis de Oportunidades de Compra:**
-* Métricas agregadas de variación de precios por insumo/proveedor a lo largo del tiempo exponiendo tableros en **Databricks SQL**.
+3. **Flujo Interactivo (Human-in-the-Loop):**
+* El agente generador de código debe solicitar aprobación y explicar las decisiones de diseño antes de modificar módulos existentes o generar más de 50 líneas de código.
 
 
 
 ---
 
-## 📊 Matriz Comparativa de Evolución de Versiones
+## 7. Estimación de Costos e Infraestructura
 
-| Característica | v1.0 (MVP Core) | v2.0 (Event-Driven SaaS) | v3.0 (Human-in-the-Loop) | v4.0 (Enterprise FinTech) |
-| --- | --- | --- | --- | --- |
-| **Ingesta** | REST API Manual | Asíncrona (Auto-Loader) | Asíncrona + Manual UI | Multi-canal (Email, API, Storage) |
-| **Procesamiento** | Lote / Script PySpark | Event Grid Trigger | Event Grid + Manual Review | Micro-batches + ML Categorization |
-| **Modelos AI** | GPT-4o / GPT-4o-mini | GPT-4o-mini (Optimizado) | GPT-4o-mini + Prompt Refinement | Vision LLM + RAG Contable |
-| **Excepciones** | Error Log | Error Log + Notification | Interface UI de Corrección | Auto-Corrección por Embeddings |
-| **Persistencia** | Delta Lake (Silver) | Postgres + Delta Silver | Postgres + Delta Silver/Gold | Unity Catalog + Databricks SQL |
+| Entorno | Estrategia de Costo | Estimación Mensual (USD) |
+| --- | --- | --- |
+| **Fase MVP / Pre-Comercialización** | Serverless (Neon/Supabase + Azure Container Apps + GPT-4o-mini + Databricks Auto-Termination) | **$15.00 - $50.00 USD** |
+| **Fase Escalado / Producción** | Dedicated (Azure App Service B2 + Postgres Flexible + Databricks Jobs Compute + GPT-4o) | **$155.00 - $457.00 USD** |
