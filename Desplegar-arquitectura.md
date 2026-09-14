@@ -194,3 +194,119 @@ docker push tu_usuario_docker/saas-backend:v1
 
 
 2. Actualiza el nombre de la imagen en Terraform y ejecuta `terraform apply` para actualizar el Azure Container App.
+
+---
+Para estructurar los ambientes de **Desarrollo (DEV)**, **Pruebas/Staging (QA)** y **Producción (PROD)** de forma limpia, escalable y sin disparar costos innecesarios, aplicaremos la estrategia de **aislamiento de recursos a nivel de Azure Resource Groups y esquemas en PostgreSQL/Databricks**.
+
+Esta estructura te permite probar con tranquilidad en local/DEV sin riesgo de afectar datos de clientes o llamadas reales a la API de Siigo en PROD.
+
+---
+
+### 🏗️ 1. Estrategia de Aislamiento por Ambiente
+
+| Componente | Ambiente DEV (Local / Sandbox) | Ambiente QA / Staging (Pruebas) | Ambiente PROD (Producción) |
+| --- | --- | --- | --- |
+| **Azure Resource Group** | `rg-saas-invoices-dev` | `rg-saas-invoices-qa` | `rg-saas-invoices-prod` |
+| **PostgreSQL DB** | Neon/Supabase Tier Gratis (`db_dev`) | Neon/Supabase Branch (`db_qa`) | Azure Postgres / Neon Tier de Pago (`db_prod`) |
+| **Data Lake Storage** | Contenedor `bronze-dev` | Contenedor `bronze-qa` | Contenedor `bronze-prod` |
+| **Unity Catalog (Databricks)** | Catalogo `saas_dev` | Catalogo `saas_qa` | Catalogo `saas_prod` |
+| **FastAPI Backend** | Local (`localhost:8000`) | Azure Container Apps (`app-qa`) | Azure Container Apps (`app-prod`) |
+| **API Siigo Target** | **Mock Server** / Sandbox Siigo | Sandbox Siigo API | Producción Siigo API |
+
+---
+
+### 🛠️ 2. Implementación con Terraform (Workspace / Directorios)
+
+La forma más mantenible de manejar múltiples ambientes en Terraform es mediante **directorios por ambiente** compartiendo un módulo reutilizable.
+
+**Estructura del Proyecto de Infraestructura:**
+
+```text
+infrastructure/
+├── modules/
+│   └── saas_stack/         # Código base de Terraform (Storage, Databricks, Container App)
+│       ├── main.tf
+│       ├── variables.tf
+│       └── outputs.tf
+└── environments/
+    ├── dev/
+    │   ├── main.tf         # Llama al módulo con var.environment = "dev"
+    │   └── terraform.tfvars
+    ├── qa/
+    │   ├── main.tf         # Llama al módulo con var.environment = "qa"
+    │   └── terraform.tfvars
+    └── prod/
+        ├── main.tf         # Llama al módulo con var.environment = "prod"
+        └── terraform.tfvars
+
+```
+
+**Ejemplo de llamada en `environments/dev/main.tf`:**
+
+```hcl
+module "saas_dev" {
+  source      = "../../modules/saas_stack"
+  environment = "dev"
+  location    = "eastus"
+  
+  # Limites bajos para DEV (Scale-to-Zero)
+  min_replicas = 0
+  max_replicas = 1
+}
+
+```
+
+---
+
+### 📂 3. Aislamiento en Azure Databricks (Unity Catalog)
+
+En Azure Databricks, **un solo Workspace** (en fase MVP) puede gobernar los 3 ambientes usando la jerarquía de **Catalogs** de Unity Catalog:
+
+```sql
+-- Ambiente de Desarrollo
+CREATE CATALOG IF NOT EXISTS saas_dev;
+CREATE SCHEMA IF NOT EXISTS saas_dev.silver_invoices;
+
+-- Ambiente de QA
+CREATE CATALOG IF NOT EXISTS saas_qa;
+CREATE SCHEMA IF NOT EXISTS saas_qa.silver_invoices;
+
+-- Ambiente de Producción
+CREATE CATALOG IF NOT EXISTS saas_prod;
+CREATE SCHEMA IF NOT EXISTS saas_prod.silver_invoices;
+
+```
+
+> **Regla de Desarrollo:** En los scripts PySpark, la variable `ENVIRONMENT` definirá a qué catálogo escribir:
+> `df.write.format("delta").saveAsTable(f"saas_{ENV}.silver_invoices.stg_parsed_invoices")`
+
+---
+
+### 🔐 4. Manejo de Variables de Entorno en FastAPI (`.env`)
+
+En el repositorio del backend, gestiona la configuración dinámicamente usando `pydantic-settings`:
+
+```python
+# src/config.py
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    ENV: str = "dev"  # dev, qa, prod
+    DATABASE_URL: str
+    AZURE_OPENAI_KEY: str
+    SIIGO_API_URL: str = "https://api.siigo.com/v1" # En DEV se cambia por el MockServer
+    
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+
+```
+
+---
+
+### ⚡ Resumen para Ejecutar Hoy
+
+1. **DEV:** Trabajas localmente en tu equipo con PySpark local, una base de datos gratis en Neon/Supabase (`saas_dev`) y ejecutando FastAPI en `localhost`.
+2. **QA / STAGING:** Te sirve para probar cargas reales de facturas PDF en Azure y verificar que el Excel o la API de Siigo responda adecuadamente sin alterar datos de producción.
+3. **PROD:** Se despliega únicamente cuando vas a conectar a los primeros clientes reales, activando el escalado y alertas en Azure Log Analytics.
