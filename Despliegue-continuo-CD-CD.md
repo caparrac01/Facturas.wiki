@@ -519,4 +519,52 @@ Para obligar a que nadie pueda subir código directo a `main` o `develop` sin pa
 
 Con esto, cada vez que alguien cree un Pull Request hacia `main`, Azure DevOps ejecutará automáticamente la etapa `BuildAndTest`. Si los test fallan, el PR quedará bloqueado automáticamente.
 
---
+---
+
+Para esta arquitectura en particular, **Azure DevOps se puede utilizar de forma 100% gratuita** si te mantienes dentro del nivel gratuito (*Free Tier*). Sin embargo, la respuesta se compone de **dos partes**: los costos del orquestador (**Azure DevOps**) y los costos de la infraestructura que vas a desplegar (**recursos de Azure y Databricks**).
+
+---
+
+### 1. Costo de Azure DevOps (Nivel Gratuito)
+
+Microsoft ofrece un plan gratuito bastante generoso en Azure DevOps Services para proyectos individuales o equipos pequeños:
+
+| Concepto | Nivel Gratuito (*Free Tier*) | Costo si te pasas del límite |
+| --- | --- | --- |
+| **Usuarios** | **5 usuarios "Basic" gratis** (Acceso completo a Repos, Pipelines, Boards). | **$6 USD / mes** por usuario adicional. |
+| **Tiempo de Pipelines (CI/CD)** | **1,800 minutos al mes** en Microsoft-Hosted Agents (suficiente para ~60 a 90 ejecuciones/mes). | **$40 USD / mes** por trabajo en paralelo adicional sin límite de minutos. |
+| **Ejecuciones simultáneas** | 1 trabajo en paralelo gratis. | Se paga si necesitas ejecutar 2 o más desplegados al mismo tiempo. |
+| **Azure Artifacts** (Opcional) | 2 GB gratis (para paquetes Python, etc.). | **$2 USD / GB / mes** adicional. |
+
+> ⚠️ **Nota sobre la primera configuración:** Para evitar abusos en minería de criptomonedas, Microsoft exige en organizaciones nuevas solicitar la habilitación gratuita de los minutos de ejecuciones (*Parallel Jobs*) completando un formulario de verificación simple desde la interfaz de Azure DevOps.
+
+---
+
+### 2. Costos de los Recursos Desplegados (Azure & Databricks)
+
+Azure DevOps en sí **no te cobra por ejecutar las tareas**, pero sí pagas por los recursos informáticos que el pipeline crea, actualiza o consume en tu suscripción de Azure:
+
+1. **Azure Container Apps (Backend FastAPI):**
+* **Nivel gratuito mensual:** Las primeras 180,000 vCPU-segundos y 2 millones de peticiones son gratuitas al mes. Para entornos de desarrollo o pruebas ligeras, suele salir en **$0 USD**.
+
+
+2. **Databricks Workspace (Pipelines PySpark):**
+* El pipeline únicamente sube/sincroniza los scripts `.py` o notebooks al workspace de Databricks. Subir el código es **gratis** (no consume compute DBU).
+* Solo pagas minutos de clúster (*DBUs*) si dentro del pipeline agregas un paso para **ejecutar un Job de PySpark** inmediatamente como prueba funcional.
+
+
+3. **PostgreSQL (Base de datos Externa):**
+* Si usas servicios como **Neon.tech** o **Supabase**, cuentan con niveles gratuitos (*Free Tier*).
+* Si usas **Azure Database for PostgreSQL Flexible Server**, se factura de acuerdo al tamaño de la instancia seleccionada.
+
+
+
+---
+
+### 💡 Recomendación para mantener el costo en $0 USD
+
+1. Mantén la cantidad de desarrolladores en la organización en **5 o menos usuarios**.
+2. Si agotas los **1,800 minutos mensuales** de los agentes hospedados por Microsoft, puedes configurar un **Self-Hosted Agent** (un agente propio corriendo en una máquina local o VM pequeña), el cual es totalmente gratuito y te otorga minutos ilimitados.
+3. Configura las instancias de Azure Container Apps en el entorno DEV para que escalen a **0 réplicas** (`minReplicas = 0`) cuando no reciban tráfico, evitando cobros cuando no estés probando la API.
+
+---
