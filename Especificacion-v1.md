@@ -158,3 +158,103 @@ class ExtractedInvoice(BaseModel):
 | --- | --- | --- |
 | **Fase MVP / Pre-Comercialización** | Serverless (Neon/Supabase + Azure Container Apps + GPT-4o-mini + Databricks Auto-Termination) | **$15.00 - $50.00 USD** |
 | **Fase Escalado / Producción** | Dedicated (Azure App Service B2 + Postgres Flexible + Databricks Jobs Compute + GPT-4o) | **$155.00 - $457.00 USD** |
+
+
+Se adiciona la capacidad de exportar las facturas procesadas a un archivo Excel estructurado (compatible con la plantilla de carga masiva de compras de Siigo), permitiendo al usuario realizar el cargue manual en el ERP mientras se habilita la sincronización automática por API.
+
+---
+
+### 📄 Adición a la Spec v1.0: Módulo de Exportación a Excel (Cargue Manual Siigo)
+
+#### 1. Requisito Funcional Adicional (RF-1.5)
+
+* **Generación de Plantilla Excel:** El sistema debe permitir descargar los datos extraídos y validados en formato `.xlsx`.
+* **Compatibilidad con Siigo:** La estructura del archivo generado debe coincidir exactamente con los campos requeridos por la plantilla de *Importación de Compras / Facturas de Proveedor* de Siigo (Fecha de elaboración, NIT Proveedor, Nombre Proveedor, Prefijo, Factura No., Código Producto/Cuenta, Cantidad, Valor Unitario, IVA, Total).
+
+#### 2. Arquitectura de Generación de Excel
+
+```
+[ Databricks Silver Layer ] ──> ( Pandas / OpenPyXL ) ──> [ FastAPI Endpoint ]
+                                                                  │
+                                                                  ▼
+                                                      (.xlsx Stream / Download)
+
+```
+
+#### 3. Especificación Técnica de Implementación (`/src/services/excel_exporter.py`)
+
+Se utiliza `pandas` y `openpyxl` en la capa del backend (FastAPI) o directamente en Databricks para formatear el DataFrame resultante:
+
+```python
+import pandas as pd
+from io import BytesIO
+from typing import List
+from src.schemas.invoice import ExtractedInvoice
+
+def generate_siigo_excel_template(invoices: List[ExtractedInvoice]) -> BytesIO:
+    """
+    Transforma la lista de facturas validadas al formato de plantilla plana para Siigo ERP.
+    """
+    rows = []
+    for inv in invoices:
+        for item in inv.items:
+            rows.append({
+                "Encabezado - Comprobante": "Factura de Compra",
+                "Encabezado - Prefijo": inv.prefix or "",
+                "Encabezado - Consecutivo": inv.invoice_number,
+                "Encabezado - Fecha de Elaboración": inv.issue_date,
+                "Tercero - Identificación": inv.vendor.nit,
+                "Tercero - Sucursal": 0,
+                "Detalle - Código Cuenta/Producto": item.account_code or "513595", # Cuenta por defecto
+                "Detalle - Descripción": item.description,
+                "Detalle - Cantidad": item.quantity,
+                "Detalle - Valor Unitario": item.price,
+                "Detalle - % Impuesto IVA": item.tax_id or 0,
+                "Encabezado - Total Factura": inv.total
+            })
+    
+    df_excel = pd.DataFrame(rows)
+    
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df_excel.to_excel(writer, index=False, sheet_name="Cargue_Siigo")
+    
+    output.seek(0)
+    return output
+
+```
+
+#### 4. Endpoint en FastAPI para Descarga (`/api/v1/invoices/export/excel`)
+
+```python
+from fastapi import APIRouter, Response
+from src.services.excel_exporter import generate_siigo_excel_template
+
+router = APIRouter()
+
+@router.get("/invoices/export/excel")
+async def download_invoices_excel(batch_id: str):
+    # 1. Obtener facturas validadas de la BD o Tabla Delta
+    invoices = await get_validated_invoices_by_batch(batch_id)
+    
+    # 2. Generar archivo en memoria
+    excel_stream = generate_siigo_excel_template(invoices)
+    
+    # 3. Retornar archivo de descarga
+    headers = {
+        'Content-Disposition': f'attachment; filename="cargue_siigo_lote_{batch_id}.xlsx"'
+    }
+    return Response(
+        content=excel_stream.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=headers
+    )
+
+```
+
+---
+
+### 🎯 Beneficios de esta Adición en la v1.0
+
+1. **Adopción Inmediata sin Depender de Credenciales API:** Si un cliente aún no tiene habilitada su API Key en Siigo v1, puede usar el SaaS desde el día 1 descargando el Excel y cargándolo manualmente en el ERP.
+2. **Plan de Respaldo (Fallback):** Ante cualquier indisponibilidad de la API de Siigo, el usuario no se detiene en su operación contable.
