@@ -145,3 +145,144 @@ Modulo Python integrado en el backend que ejecuta la secuencia transaccional:
 * **Integración Exitosa:** Registro correcto del comprobante contable dentro del software Siigo Nube del cliente.
 
 ---
+
+Para incorporar la **descarga de un reporte en Excel o CSV** en la **Fase 1 (MVP)**, adaptamos la arquitectura para que el usuario pueda exportar los datos contables extraídos, ya sea para auditoría interna, revisión previa a la contabilización o para importar masivamente en sistemas que no usen la API directa.
+
+---
+
+## 🏗️ Actualización de la Arquitectura - Fase 1 (Con Exportación)
+
+Añadimos un **módulo generador de reportes** en el Backend (FastAPI) y una acción directa en la interfaz del Frontend (Next.js):
+
+```
+                                    ┌────────────────────────────────────┐
+                                    │      FRONTEND (Next.js)            │
+                                    │  • Vista de Tabla de Facturas      │
+                                    │  • [Botón] "Descargar Excel / CSV" │
+                                    └─────────────────┬──────────────────┘
+                                                      │
+                                                      ▼ (GET /invoices/export?format=xlsx)
+┌─────────────────────────────────────────────────────┴──────────────────────────────────────────────────────┐
+│                                             FASTAPI BACKEND                                                │
+│                                                                                                            │
+│  ┌───────────────────────────────┐      ┌───────────────────────────────┐     ┌─────────────────────────┐  │
+│  │ 1. Consulta SQL en Postgres   │ ───> │ 2. Generación en Memoria      │ ───>│ 3. Respuesta Streaming  │  │
+│  │    (Filtrado por Org y Fecha) │      │    (Pandas / OpenPyXL)        │     │    (FileResponse / Blob)│  │
+│  └───────────────────────────────┘      └───────────────────────────────┘     └─────────────────────────┘  │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+```
+
+---
+
+## 📌 Modificaciones Específicas por Componente
+
+### 1. Frontend (Next.js / React)
+
+* **Acciones en Lote (Bulk Actions):** En la tabla de facturas procesadas, se agrega una casilla para seleccionar múltiples facturas y un menú desplegable: **"Exportar Selección" -> [ Excel (.xlsx) | CSV (.csv) ]**.
+* **Filtros por Fecha y Estado:** Permite exportar, por ejemplo, *"Todas las facturas aprobadas del mes de agosto 2026"*.
+
+### 2. Capa de API Backend (FastAPI)
+
+Se crea un endpoint dedicado que genera el archivo **al vuelo en memoria** (usando `BytesIO`) para evitar escribir archivos temporales en el disco del servidor, garantizando máxima velocidad y seguridad de los datos:
+
+* **Endpoint:** `GET /api/v1/invoices/export`
+* **Parámetros:** `format` (`excel` o `csv`), `start_date`, `end_date`, `status` (`PENDING`, `APPROVED`, `PROCESSED_IN_SIIGO`).
+* **Librerías sugeridas en Python:** `pandas` y `openpyxl`.
+
+---
+
+## 💻 Implementación del Endpoint de Exportación (FastAPI)
+
+Aquí tienes el código listo para integrar en tu servicio de FastAPI:
+
+```python
+import io
+from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi.responses import StreamingResponse
+import pandas as pd
+from typing import Optional
+from datetime import date
+
+router = APIRouter(prefix="/api/v1/invoices", tags=["Invoices"])
+
+@router.get("/export")
+async def export_invoices(
+    export_format: str = Query("xlsx", regex="^(xlsx|csv)$"),
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    # db: Session = Depends(get_db),
+    # current_user: User = Depends(get_current_user)
+):
+    """
+    Exporta las facturas procesadas a un archivo Excel (.xlsx) o CSV (.csv).
+    """
+    # 1. Recuperar facturas desde PostgreSQL (filtrado por tenant/organización)
+    # Ejemplo de estructura de datos obtenida de la BD:
+    data = [
+        {
+            "ID Factura": "INV-001",
+            "Fecha Emisión": "2026-08-15",
+            "NIT Proveedor": "900123456-1",
+            "Proveedor": "Servicios Cloud S.A.S.",
+            "Concepto / Ítem": "Suscripción Servidores Databricks",
+            "Cuenta Contable Sugerida": "513505",
+            "Subtotal (COP)": 1500000.0,
+            "IVA (COP)": 285000.0,
+            "Total (COP)": 1785000.0,
+            "Estado Siigo": "PROCESSED_IN_SIIGO",
+            "ID Comprobante Siigo": "CC-2026-89"
+        },
+        {
+            "ID Factura": "INV-002",
+            "Fecha Emisión": "2026-08-20",
+            "NIT Proveedor": "800987654-3",
+            "Proveedor": "Papelería Nacional LTDA",
+            "Concepto / Ítem": "Resmas de Papel y Papelería",
+            "Cuenta Contable Sugerida": "519530",
+            "Subtotal (COP)": 200000.0,
+            "IVA (COP)": 38000.0,
+            "Total (COP)": 238000.0,
+            "Estado Siigo": "PENDING",
+            "ID Comprobante Siigo": "N/A"
+        }
+    ]
+
+    if not data:
+        raise HTTPException(status_code=404, detail="No hay facturas disponibles para exportar.")
+
+    df = pd.DataFrame(data)
+    stream = io.BytesIO()
+
+    # 2. Generación según el formato solicitado
+    if export_format == "xlsx":
+        with pd.ExcelWriter(stream, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="Facturas Procesadas")
+        
+        stream.seek(0)
+        filename = f"reporte_facturas_{date.today().strftime('%Y%m%d')}.xlsx"
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    else:  # CSV
+        # Se usa codificación utf-8-sig para que Excel abra correctamente los caracteres especiales (ñ, acentos)
+        stream.write(df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"))
+        stream.seek(0)
+        filename = f"reporte_facturas_{date.today().strftime('%Y%m%d')}.csv"
+        media_type = "text/csv"
+
+    # 3. Retornar respuesta de descarga
+    headers = {
+        "Content-Disposition": f"attachment; filename={filename}"
+    }
+    return StreamingResponse(stream, media_type=media_type, headers=headers)
+
+```
+
+---
+
+## 🎯 Beneficios de esta Adición en la Fase 1
+
+1. **Flexibilidad para el Contador:** Si el cliente prefiere validar en Excel antes de enviar a Siigo, o si usa un software contable distinto temporalmente, no queda bloqueado.
+2. **Plantilla de Carga Masiva a Siigo:** Puedes adaptar las columnas del Excel/CSV exportado para que coincidan exactamente con el **formato oficial de importación por archivo plano de Siigo**, sirviendo como plan de respaldo si la API de Siigo experimenta caídas o intermitencias.
+
+---
